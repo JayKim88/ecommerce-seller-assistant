@@ -1,0 +1,91 @@
+# 의미론적 레이어 — Q&A 검증기가 참조할 허용목록(allowlist)
+#
+# 목적: 자연어 질의가 만드는 "구조화된 plan"이 이 파일에 정의된 metric_id/filters/group_by
+# 범위를 벗어나면 검증기가 거부(rejected)하거나 명확화(clarify)를 요청한다.
+# LLM은 이 파일에 없는 metric을 지어내면 안 되고, 검증기는 이 파일에 없는 걸 통과시키면 안 된다.
+# — 기획서 §9.2 "LLM은 실행 표면을 직접 열지 않는다" 원칙의 실제 구현 지점.
+#
+# 이 파일이 정의하는 범위를 벗어나는 질문은 전부 "지원 안 함"으로 명확화 응답한다 — 추측 금지.
+#
+# 필터 이름 규칙 (docs/technical_design.md의 DDL 컬럼명과 반드시 일치시킨다):
+#   - 범위 필터는 <실제 컬럼명>_from / <실제 컬럼명>_to 로 명명한다.
+#     예: orders.ordered_at 컬럼에 대한 범위 필터 → ordered_at_from, ordered_at_to
+#   - 계산된(원본 컬럼이 그대로 아닌) 필터는 caveats에 계산식을 명시한다.
+#   - group_by도 실제 컬럼명을 그대로 쓰되, 컬럼에서 파생되는 경우(예: 날짜 버킷) caveats에 명시한다.
+
+version: 1
+domain: ecommerce_seller_ops
+timezone: Asia/Seoul
+default_row_limit: 200
+
+metrics:
+  - id: daily_revenue
+    nl: 일별 매출
+    grain: date / channel
+    definition: "채널별·일자별 주문 금액 합계 (취소 건 제외)"
+    source_table: orders
+    filters_allowed: [ordered_at_from, ordered_at_to, channel_id]
+    group_by_allowed: [order_date, channel_id]
+    caveats:
+      - "status='canceled'인 주문은 매출에서 제외한다."
+      - "타임존은 Asia/Seoul 기준으로 날짜 경계를 계산한다."
+      - "group_by의 order_date는 실제 컬럼이 아니라 ordered_at을 Asia/Seoul 기준 날짜로 버킷팅한 파생값이다."
+
+  - id: product_sales_ranking
+    nl: 품목별 판매수량 순위
+    grain: product
+    definition: "기간·채널 내 상품별 판매 수량 합계"
+    source_table: orders
+    filters_allowed: [ordered_at_from, ordered_at_to, channel_id]
+    group_by_allowed: [product_id, channel_id]
+    default_limit: 20
+    caveats:
+      - "취소된 주문은 판매수량에서 제외한다."
+
+  - id: low_stock_products
+    nl: 재고 부족 품목
+    grain: product / channel
+    definition: "채널별 재고 수량이 low_stock_threshold 이하인 상품 목록"
+    source_table: inventory
+    filters_allowed: [channel_id]
+    group_by_allowed: [product_id, channel_id]
+    caveats:
+      - "threshold는 inventory.low_stock_threshold 컬럼값을 그대로 쓴다(상품·채널마다 다를 수 있음, 고정값 아님)."
+
+  - id: inventory_mismatch
+    nl: 채널간 재고 불일치
+    grain: product (여러 채널 비교)
+    definition: "동일 상품이 채널마다 재고 수량이 다르게 잡혀 있는 경우"
+    source_table: inventory
+    filters_allowed: [product_id]
+    group_by_allowed: [product_id]
+    caveats:
+      - "실제 '불일치'의 기준(허용 오차)은 아직 미정 — 구현 시 결정 필요(docs/technical_design.md §5 참고)."
+
+  - id: open_inquiries
+    nl: 미답변 CS/리뷰
+    grain: inquiry
+    definition: "status='open'인 문의·리뷰, 경과일 포함"
+    source_table: inquiries
+    filters_allowed: [channel_id, received_at_days_ago_min]
+    group_by_allowed: [channel_id]
+    caveats:
+      - "received_at_days_ago_min은 실제 컬럼이 아니라 계산된 필터다: WHERE now() - received_at >= (해당 값) days."
+      - "content 컬럼에 고객 개인정보가 포함될 수 있음 — 기획서 §7.2 참고, 실서비스 전환 시 마스킹 필요."
+
+  - id: settlement_forecast
+    nl: 채널별 정산 예정 금액
+    grain: channel / period
+    definition: "채널별 정산 주기·기준을 반영한 예정 정산액과 실제 입금액 비교"
+    source_table: settlements
+    filters_allowed: [channel_id, period_start_from, period_start_to]
+    group_by_allowed: [channel_id]
+    caveats:
+      - "period_start_from/period_start_to는 settlements.period_start 컬럼에 대한 범위 필터다."
+      - "채널마다 정산 주기·기준(구매확정 vs 배송완료)이 다르다 — docs/persona_research.md §2 참고."
+      - "expected_date를 지난 pending 상태는 '지연'으로 간주해 알림 대상이 된다(기획서 §5.1 기능 6)."
+
+# 이 목록에 없는 것 (의도적으로 배제, 기획서 §5.2 MVP 범위 밖)
+excluded_for_now:
+  - 광고 성과 지표 (기획서 §4.2 커버리지 비교에서 MVP 제외로 확정)
+  - 공급처/발주 원가 관련 지표 (재고 조정 "제안"은 하지만 발주 자체는 액션 레이어, 조회 지표 아님)
